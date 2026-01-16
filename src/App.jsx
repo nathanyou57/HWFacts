@@ -1,5 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import {
+  addDoc,
+  collection,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+} from 'firebase/firestore'
 import './App.css'
+import { db } from './firebaseConfig'
 
 const ACCESS_CODE = 'hwguest'
 
@@ -15,14 +24,177 @@ const milestones = [
 ]
 
 function App() {
+  const [theme, setTheme] = useState(() => {
+    const stored = localStorage.getItem('hw-theme')
+    if (stored === 'dark' || stored === 'light') return stored
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+  })
   const [isAuthed, setIsAuthed] = useState(false)
   const [form, setForm] = useState({ email: '', code: '' })
   const [error, setError] = useState('')
+  const [reflections, setReflections] = useState([])
+  const [reflectionText, setReflectionText] = useState('')
+  const [reflectionError, setReflectionError] = useState('')
+  const [reflectionLoading, setReflectionLoading] = useState(false)
+  const [reflectionSubmitting, setReflectionSubmitting] = useState(false)
+  const [pongScore, setPongScore] = useState({ hits: 0, misses: 0 })
+  const canvasRef = useRef(null)
 
   useEffect(() => {
     const saved = localStorage.getItem('hw-auth')
     if (saved === 'true') setIsAuthed(true)
   }, [])
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme)
+    localStorage.setItem('hw-theme', theme)
+  }, [theme])
+
+  useEffect(() => {
+    if (!isAuthed) {
+      setReflections([])
+      return
+    }
+    setReflectionLoading(true)
+    const q = query(collection(db, 'reflections'), orderBy('createdAt', 'desc'))
+    const unsub = onSnapshot(
+      q,
+      (snapshot) => {
+        const items = snapshot.docs.map((doc) => {
+          const data = doc.data()
+          return {
+            id: doc.id,
+            text: data.text || '',
+            author: data.author || 'Guest',
+            createdAt: data.createdAt?.toDate ? data.createdAt.toDate() : null,
+          }
+        })
+        setReflections(items)
+        setReflectionLoading(false)
+      },
+      () => setReflectionLoading(false)
+    )
+    return () => unsub()
+  }, [isAuthed])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    const width = 640
+    const height = 220
+    canvas.width = width
+    canvas.height = height
+
+    let animationFrame
+    const paddle = { x: 16, y: height / 2 - 35, w: 12, h: 70, dy: 0 }
+    const ball = { x: width / 2, y: height / 2, vx: 3.5, vy: 2.5, r: 8 }
+    const keys = new Set()
+    const maxSpeed = 6
+    const speedStep = 0.15
+
+    const getPalette = () => {
+      const styles = getComputedStyle(document.documentElement)
+      return {
+        bg: styles.getPropertyValue('--card').trim() || '#0f172a',
+        fg: styles.getPropertyValue('--text').trim() || '#e5e7eb',
+        accent: styles.getPropertyValue('--accent').trim() || '#22d3ee',
+        border: styles.getPropertyValue('--border').trim() || '#1f2937',
+      }
+    }
+    let palette = getPalette()
+
+    const onKeyDown = (e) => {
+      if (e.key === 'ArrowUp' || e.key === 'w') keys.add('up')
+      if (e.key === 'ArrowDown' || e.key === 's') keys.add('down')
+    }
+    const onKeyUp = (e) => {
+      if (e.key === 'ArrowUp' || e.key === 'w') keys.delete('up')
+      if (e.key === 'ArrowDown' || e.key === 's') keys.delete('down')
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+
+    const resetBall = (miss = false) => {
+      if (miss) setPongScore((s) => ({ ...s, misses: s.misses + 1 }))
+      ball.x = width / 2
+      ball.y = height / 2
+      ball.vx = 3.5 * (Math.random() > 0.5 ? 1 : -1)
+      ball.vy = 2.5 * (Math.random() > 0.5 ? 1 : -1)
+    }
+
+    const draw = () => {
+      palette = getPalette()
+      ctx.fillStyle = palette.bg
+      ctx.fillRect(0, 0, width, height)
+
+      ctx.strokeStyle = palette.border
+      ctx.setLineDash([6, 8])
+      ctx.beginPath()
+      ctx.moveTo(width / 2, 0)
+      ctx.lineTo(width / 2, height)
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      ctx.fillStyle = palette.accent
+      ctx.fillRect(paddle.x, paddle.y, paddle.w, paddle.h)
+
+      ctx.beginPath()
+      ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2)
+      ctx.fillStyle = palette.fg
+      ctx.fill()
+    }
+
+    const update = () => {
+      paddle.dy = 0
+      if (keys.has('up')) paddle.dy = -5
+      if (keys.has('down')) paddle.dy = 5
+      paddle.y = Math.max(0, Math.min(height - paddle.h, paddle.y + paddle.dy))
+
+      ball.x += ball.vx
+      ball.y += ball.vy
+
+      if (ball.y - ball.r <= 0 || ball.y + ball.r >= height) {
+        ball.vy *= -1
+      }
+
+      const hitPaddle =
+        ball.x - ball.r <= paddle.x + paddle.w &&
+        ball.y >= paddle.y &&
+        ball.y <= paddle.y + paddle.h &&
+        ball.vx < 0
+
+      if (hitPaddle) {
+        const hitPos = (ball.y - paddle.y - paddle.h / 2) / (paddle.h / 2)
+        ball.vx = Math.min(maxSpeed, Math.abs(ball.vx) + speedStep)
+        ball.vx *= -1
+        ball.vy += hitPos * 2
+        setPongScore((s) => ({ ...s, hits: s.hits + 1 }))
+      }
+
+      if (ball.x + ball.r >= width) {
+        ball.vx *= -1
+      }
+
+      if (ball.x - ball.r <= 0) {
+        resetBall(true)
+      }
+    }
+
+    const loop = () => {
+      update()
+      draw()
+      animationFrame = requestAnimationFrame(loop)
+    }
+    loop()
+
+    return () => {
+      cancelAnimationFrame(animationFrame)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+    }
+  }, [theme])
 
   const handleSubmit = (e) => {
     e.preventDefault()
@@ -47,6 +219,39 @@ function App() {
     setForm({ email: '', code: '' })
   }
 
+  const handleAddReflection = async (e) => {
+    e.preventDefault()
+    if (!isAuthed) {
+      setReflectionError('Sign in to share a reflection.')
+      return
+    }
+    const text = reflectionText.trim()
+    if (!text) {
+      setReflectionError('Add a short reflection before posting.')
+      return
+    }
+    if (text.length > 280) {
+      setReflectionError('Keep reflections under 280 characters.')
+      return
+    }
+    try {
+      setReflectionSubmitting(true)
+      setReflectionError('')
+      await addDoc(collection(db, 'reflections'), {
+        text,
+        author: form.email || 'Guest',
+        createdAt: serverTimestamp(),
+      })
+      setReflectionText('')
+    } catch (err) {
+      setReflectionError('Could not post right now. Please try again.')
+    } finally {
+      setReflectionSubmitting(false)
+    }
+  }
+
+  const toggleTheme = () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))
+
   return (
     <div className="page">
       <header className="hero">
@@ -62,6 +267,11 @@ function App() {
             <span>Founded: 1900 (Harvard), 1937 (Westlake)</span>
             <span>Merger: 1991</span>
             <span>Students: ~1,600</span>
+          </div>
+          <div className="hero__actions">
+            <button className="btn ghost small" onClick={toggleTheme}>
+              Toggle {theme === 'dark' ? 'Light' : 'Dark'} mode
+            </button>
           </div>
         </div>
         {isAuthed ? (
@@ -188,6 +398,51 @@ function App() {
           </section>
 
           <section className="section">
+            <h2>Visitor reflections</h2>
+            <div className="card reflections">
+              <form className="reflections__form" onSubmit={handleAddReflection}>
+                <div className="field">
+                  <span>Share a quick thought on Harvard-Westlake&apos;s history</span>
+                  <textarea
+                    value={reflectionText}
+                    onChange={(e) => setReflectionText(e.target.value)}
+                    placeholder="e.g., The 1991 merger reshaped independent education in LA."
+                    rows={3}
+                  />
+                </div>
+                {reflectionError && <div className="error">{reflectionError}</div>}
+                <div className="reflections__actions">
+                  <span className="muted small">
+                    {reflectionText.length}/280 • Live shared list (Firestore)
+                  </span>
+                  <button className="btn" type="submit" disabled={reflectionSubmitting}>
+                    {reflectionSubmitting ? 'Posting...' : 'Post'}
+                  </button>
+                </div>
+              </form>
+              <div className="reflections__list">
+                {reflectionLoading && <p className="muted">Loading reflections...</p>}
+                {!reflectionLoading && reflections.length === 0 && (
+                  <p className="muted">Be the first to add a reflection.</p>
+                )}
+                {reflections.map((item) => (
+                  <div key={item.id} className="reflection">
+                    <p>{item.text}</p>
+                    <div className="reflection__meta">
+                      <span>{item.author}</span>
+                      <span>
+                        {item.createdAt
+                          ? item.createdAt.toLocaleString()
+                          : 'Pending sync...'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          <section className="section">
             <h2>Milestones</h2>
             <div className="timeline">
               {milestones.map((item) => (
@@ -244,6 +499,18 @@ function App() {
           </ul>
         </section>
       )}
+
+      <section className="section">
+        <h2>Pong study break</h2>
+        <div className="card pong">
+          <div className="pong__stats">
+            <span>Hits: {pongScore.hits}</span>
+            <span>Misses: {pongScore.misses}</span>
+            <span className="muted small">Use W/↑ and S/↓ to move</span>
+          </div>
+          <canvas ref={canvasRef} className="pong__canvas" />
+        </div>
+      </section>
 
       <footer className="footer">
         <p>Harvard-Westlake School — purpose beyond self.</p>
